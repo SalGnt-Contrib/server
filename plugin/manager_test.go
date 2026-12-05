@@ -3,12 +3,15 @@
 package plugin
 
 import (
+	"debug/buildinfo"
 	"errors"
 	"fmt"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path"
+	"runtime/debug"
+	"slices"
 	"testing"
 	"time"
 
@@ -167,28 +170,51 @@ func (s *ManagerSuite) TestInitializePlugin_directoryInvalid_expectError() {
 	assert.Error(s.T(), s.manager.loadPlugins("<<"))
 }
 
-func (s *ManagerSuite) TestInitializePlugin_invalidPlugin_expectError() {
-	assert.Error(s.T(), s.manager.loadPlugins(test.GetProjectDir()))
+// TestInitializePlugin_invalidPlugin_expectSkipped checks that files that aren't
+// Go binaries are skipped.
+func (s *ManagerSuite) TestInitializePlugin_invalidPlugin_expectSkipped() {
+	before := len(s.manager.plugins)
+	assert.NoError(s.T(), s.manager.loadPlugins(test.GetProjectDir()))
+	assert.Len(s.T(), s.manager.plugins, before)
 }
 
-func (s *ManagerSuite) TestInitializePlugin_brokenPlugin_expectError() {
+// TestInitializePlugin_brokenPlugin_expectSkipped checks that a plugin without
+// the Gotify symbols is skipped.
+func (s *ManagerSuite) TestInitializePlugin_brokenPlugin_expectSkipped() {
 	tmpDir := test.NewTmpDir("gotify_testbrokenplugin")
 	defer tmpDir.Clean()
-	test.WithWd(path.Join(test.GetProjectDir(), "./plugin/testing/broken/nothing"), func(origWd string) {
-		exec.Command("go", "get", "-d").Run()
-		goBuildFlags := []string{"build", "-buildmode=plugin", "-o=" + tmpDir.Path("empty.so")}
+	buildTestPlugin(s.T(), "./plugin/testing/broken/nothing", tmpDir.Path("empty.so"))
 
-		goBuildFlags = append(goBuildFlags, extraGoBuildFlags...)
-
-		cmd := exec.Command("go", goBuildFlags...)
-		cmd.Stderr = os.Stderr
-		assert.Nil(s.T(), cmd.Run())
-	})
-	assert.Error(s.T(), s.manager.loadPlugins(tmpDir.Path()))
+	before := len(s.manager.plugins)
+	assert.NoError(s.T(), s.manager.loadPlugins(tmpDir.Path()))
+	assert.Len(s.T(), s.manager.plugins, before)
 }
 
-func (s *ManagerSuite) TestInitializePlugin_alreadyLoaded_expectError() {
-	assert.Error(s.T(), s.manager.loadPlugins(s.tmpDir.Path()))
+// TestInitializePlugin_alreadyLoaded_expectSkipped checks that a second plugin
+// with the same module path is skipped and the first one is kept.
+func (s *ManagerSuite) TestInitializePlugin_alreadyLoaded_expectSkipped() {
+	before := len(s.manager.plugins)
+	assert.NoError(s.T(), s.manager.loadPlugins(s.tmpDir.Path()))
+	assert.Len(s.T(), s.manager.plugins, before)
+	assert.Contains(s.T(), s.manager.plugins, examplePluginPath)
+}
+
+// TestBuildInfo_examplePluginMatchesServer checks that the build information of
+// a real plugin can be read and matches the test binary's.
+func (s *ManagerSuite) TestBuildInfo_examplePluginMatchesServer() {
+	pluginInfo, err := buildinfo.ReadFile(s.tmpDir.Path("echo.so"))
+	if !assert.NoError(s.T(), err) {
+		return
+	}
+	serverInfo, ok := debug.ReadBuildInfo()
+	if !assert.True(s.T(), ok) {
+		return
+	}
+	assert.Equal(s.T(), serverInfo.GoVersion, pluginInfo.GoVersion)
+	assert.True(s.T(), slices.ContainsFunc(pluginInfo.Deps, func(m *debug.Module) bool {
+		return m.Path == "github.com/gin-gonic/gin"
+	}), "the plugin's build information should list its dependencies")
+	assert.Empty(s.T(), buildInfoDifferences(pluginInfo, serverInfo))
 }
 
 func (s *ManagerSuite) TestInitializePlugin_alreadyEnabledInConf_expectAutoEnable() {
@@ -360,9 +386,50 @@ func TestNewManager_CannotLoadDirectory_expectError(t *testing.T) {
 	assert.Error(t, err)
 }
 
-func TestNewManager_NonPluginFile_expectError(t *testing.T) {
-	_, err := NewManager(nil, path.Join(test.GetProjectDir(), "test/assets/"), nil, nil)
-	assert.Error(t, err)
+// TestNewManager_NonPluginFile_expectSkipped checks that the manager starts
+// when the plugins directory only holds files that aren't plugins.
+func TestNewManager_NonPluginFile_expectSkipped(t *testing.T) {
+	db := testdb.NewDBWithDefaultUser(t)
+	manager, err := NewManager(db, path.Join(test.GetProjectDir(), "test/assets/"), nil, nil)
+	if assert.NoError(t, err) {
+		assert.Empty(t, manager.plugins)
+	}
+}
+
+// TestNewManager_BrokenFilesNextToWorkingPlugin_loadsWorkingPlugin checks that
+// broken files don't keep a working plugin in the same directory from loading.
+func TestNewManager_BrokenFilesNextToWorkingPlugin_loadsWorkingPlugin(t *testing.T) {
+	tmpDir := test.NewTmpDir("gotify_testbrokennexttoworking")
+	defer tmpDir.Clean()
+
+	// Go opens a plugin path only once per process and other tests already
+	// opened these plugins; building from file names gives them another path.
+	assert.NoError(t, os.WriteFile(tmpDir.Path("a-not-a-binary.so"), []byte("not a plugin"), 0o644))
+	buildTestPlugin(t, "./plugin/testing/broken/nothing", tmpDir.Path("b-no-exports.so"), "main.go")
+	buildTestPlugin(t, "./plugin/example/echo", tmpDir.Path("c-echo.so"), "echo.go")
+
+	db := testdb.NewDBWithDefaultUser(t)
+	e := gin.New()
+	manager, err := NewManager(db, tmpDir.Path(), e.Group("/plugin/:id/custom/"), nil)
+	if assert.NoError(t, err) {
+		assert.Len(t, manager.plugins, 1)
+		assert.Contains(t, manager.plugins, examplePluginPath)
+	}
+}
+
+// buildTestPlugin builds the plugin in srcDir, relative to the project
+// directory, into output, passing args on to go build.
+func buildTestPlugin(t *testing.T, srcDir, output string, args ...string) {
+	t.Helper()
+	test.WithWd(path.Join(test.GetProjectDir(), srcDir), func(origWd string) {
+		goBuildFlags := []string{"build", "-buildmode=plugin", "-o=" + output}
+		goBuildFlags = append(goBuildFlags, extraGoBuildFlags...)
+		goBuildFlags = append(goBuildFlags, args...)
+
+		cmd := exec.Command("go", goBuildFlags...)
+		cmd.Stderr = os.Stderr
+		assert.NoError(t, cmd.Run())
+	})
 }
 
 func TestNewManager_InternalApplicationManagement(t *testing.T) {

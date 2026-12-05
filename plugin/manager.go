@@ -3,12 +3,14 @@ package plugin
 import (
 	"bufio"
 	"bytes"
+	"debug/buildinfo"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"plugin"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -217,6 +219,7 @@ func (m *Manager) loadPlugins(directory string) error {
 	if err != nil {
 		return fmt.Errorf("error while reading directory %s", err)
 	}
+	serverInfo, serverInfoOK := debug.ReadBuildInfo()
 	for _, f := range pluginFiles {
 		if f.IsDir() {
 			continue
@@ -230,19 +233,47 @@ func (m *Manager) loadPlugins(directory string) error {
 		pluginPath := filepath.Join(directory, "./", name)
 
 		log.Info().Str("path", pluginPath).Msg("Loading plugin")
-		pRaw, err := plugin.Open(pluginPath)
-		if err != nil {
-			return pluginFileLoadError{name, err}
+		if !serverInfoOK {
+			log.Error().Str("path", pluginPath).Msg("Skipping plugin: the server was built without module information, so the plugin's build cannot be checked")
+			continue
 		}
-		compatPlugin, err := compat.Wrap(pRaw)
+		pluginInfo, err := buildinfo.ReadFile(pluginPath)
 		if err != nil {
-			return pluginFileLoadError{name, err}
+			log.Error().Err(err).Str("path", pluginPath).Msg("Skipping plugin: cannot read its build information, it may not be a Gotify plugin")
+			continue
 		}
-		if err := m.LoadPlugin(compatPlugin); err != nil {
-			return pluginFileLoadError{name, err}
+		if differences := buildInfoDifferences(pluginInfo, serverInfo); len(differences) > 0 {
+			logged := differences
+			if len(logged) > maxLoggedBuildDifferences {
+				logged = logged[:maxLoggedBuildDifferences]
+			}
+			log.Error().
+				Str("path", pluginPath).
+				Str("plugin_go_version", pluginInfo.GoVersion).
+				Str("server_go_version", serverInfo.GoVersion).
+				Strs("differences", logged).
+				Int("difference_count", len(differences)).
+				Msg("Skipping plugin: it was built with a different Go version or different module versions than this server. The plugin needs to be rebuilt for this Gotify version.")
+			continue
+		}
+
+		if err := m.loadPluginFile(pluginPath); err != nil {
+			log.Error().Err(pluginFileLoadError{name, err}).Str("path", pluginPath).Msg("Skipping plugin")
 		}
 	}
 	return nil
+}
+
+func (m *Manager) loadPluginFile(pluginPath string) error {
+	pRaw, err := plugin.Open(pluginPath)
+	if err != nil {
+		return err
+	}
+	compatPlugin, err := compat.Wrap(pRaw)
+	if err != nil {
+		return err
+	}
+	return m.LoadPlugin(compatPlugin)
 }
 
 // LoadPlugin loads a compat plugin, exported to sideload plugins for testing purposes.
